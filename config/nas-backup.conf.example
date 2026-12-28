@@ -1,0 +1,22 @@
+# Settings for nas-backup. The real file is /etc/nas-backup.conf.
+# Never upload the real file to GitHub, because the webhook address is a secret.
+
+# The shared folder on this server.
+SOURCE_DIR=/srv/nas
+
+# The backup server, and the folder for backups on it.
+BACKUP_HOST=nasbackup@10.20.1.20
+BACKUP_DIR=/srv/backup
+SSH_KEY=/root/.ssh/nas_backup
+
+# How many backups to keep. With one a day, 14 means two weeks.
+KEEP_SNAPSHOTS=14
+
+# "nas-backup check" sends a warning when the last backup is older than this,
+# or when a disk is fuller than this.
+MAX_AGE_HOURS=26
+MAX_USED_PERCENT=85
+
+# Where alerts go. WEBHOOK_TYPE is discord, slack or google.
+WEBHOOK_TYPE=discord
+WEBHOOK_URL=''

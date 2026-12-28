@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+#
+# nas-backup: daily copies of a NAS folder to a backup server, with alerts sent to team chat.
+# It runs on the main server and reaches the backup server over SSH.
+#
+#   nas-backup run                     make a backup now
+#   nas-backup check                   send an alert if backups are old or a disk has a problem
+#   nas-backup list                    show the backups you can restore from
+#   nas-backup restore SNAPSHOT PATH   copy a file or folder back (SNAPSHOT can be "latest")
+#   nas-backup test-alert              send a test message to the chat
+#
+# Settings are read from /etc/nas-backup.conf.
+
+set -Eeuo pipefail
+export LC_ALL=C
+
+CONFIG_FILE="${NAS_BACKUP_CONF:-/etc/nas-backup.conf}"
+SNAPSHOT_PATTERN='20[0-9][0-9]-[0-1][0-9]-[0-3][0-9]_[0-2][0-9][0-5][0-9][0-5][0-9]'
+FAIL_REASON=''
+
+log() {
+  echo "$*"
+  logger -t nas-backup -- "$*" 2>/dev/null || true
+}
+
+# Stop with a message, but without a chat alert (for mistakes made at the keyboard).
+stop() {
+  echo "nas-backup: $*" >&2
+  exit 1
+}
+
+# Stop because the backup failed. on_exit sends the alert.
+fail() {
+  FAIL_REASON="$*"
+  exit 1
+}
+
+on_exit() {
+  local code=$?
+  trap - EXIT
+  if (( code != 0 )); then
+    FAIL_REASON=${FAIL_REASON:-stopped unexpectedly (exit code $code)}
+    log "Backup FAILED: $FAIL_REASON"
+    send_alert red "❌ Backup failed" "Today's files are not backed up yet." \
+      "Reason" "$FAIL_REASON" \
+      "What to do" "Fix the problem, then run: sudo nas-backup run" || true
+  fi
+  exit "$code"
+}
+
+# Send one message to the chat. A chat problem never stops a backup.
+#   send_alert COLOUR TITLE TEXT [FIELD VALUE]...
+# Discord shows a coloured card. Slack and Google Chat get the same details as text.
+send_alert() {
+  local colour=$1 title=$2 text=$3 message
+  shift 3
+
+  if [[ -z ${WEBHOOK_URL:-} ]]; then
+    log "No WEBHOOK_URL is set, so no alert was sent."
+    return 1
+  fi
+
+  message=$(jq -cn \
+    --arg type "$WEBHOOK_TYPE" --arg colour "$colour" --arg title "$title" --arg text "$text" \
+    --arg host "$(hostname)" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+    {green: 3066993, amber: 15844367, red: 15158332, blue: 3447003} as $colours
+    | $ARGS.positional as $items
+    | [range(0; $items | length; 2) as $i
+        | {name: $items[$i], value: $items[$i + 1], inline: ($items[$i + 1] | contains("\n") | not)}] as $fields
+    | if $type == "discord" then
+        {username: "NAS Backup", embeds: [{
+          title: $title, description: $text, color: $colours[$colour],
+          fields: $fields, footer: {text: $host}, timestamp: $now}]}
+      else
+        {text: ([$title, $text] + [$fields[] | .name + ": " + .value] + [$host] | join("\n"))}
+      end' --args -- "$@")
+
+  # The address is a secret. Passing it on standard input keeps it out of the process list.
+  if ! printf 'url = "%s"\n' "$WEBHOOK_URL" |
+    curl --config - --fail --silent --output /dev/null \
+      --max-time 20 --retry 3 \
+      --header 'Content-Type: application/json; charset=UTF-8' \
+      --data "$message"
+  then
+    log "The chat alert could not be sent. Check WEBHOOK_URL and the internet connection."
+    return 1
+  fi
+}
+
+load_config() {
+  [[ -r $CONFIG_FILE ]] || stop "cannot read $CONFIG_FILE. Run this command with sudo."
+
+  # Defaults, which the settings file can change.
+  KEEP_SNAPSHOTS=14
+  MAX_AGE_HOURS=26
+  MAX_USED_PERCENT=85
+  WEBHOOK_TYPE=discord
+  WEBHOOK_URL=''
+  SSH_KEY=/root/.ssh/nas_backup
+
+  # shellcheck source=/dev/null
+  source "$CONFIG_FILE"
+
+  [[ ${SOURCE_DIR:-} == /* && ${BACKUP_DIR:-} == /* ]] ||
+    stop "SOURCE_DIR and BACKUP_DIR must be full paths in $CONFIG_FILE."
+  # These values are used in commands on the backup server, so only plain characters are allowed.
+  [[ "$BACKUP_DIR$SSH_KEY" =~ ^[A-Za-z0-9._/-]+$ ]] ||
+    stop "BACKUP_DIR and SSH_KEY can only use letters, numbers and . _ / -"
+  [[ ${BACKUP_HOST:-} =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$ ]] ||
+    stop "BACKUP_HOST must look like user@address in $CONFIG_FILE."
+  [[ $KEEP_SNAPSHOTS =~ ^[1-9][0-9]*$ ]] || stop "KEEP_SNAPSHOTS must be 1 or more."
+  [[ $MAX_AGE_HOURS =~ ^[1-9][0-9]*$ ]] || stop "MAX_AGE_HOURS must be 1 or more."
+  [[ $MAX_USED_PERCENT =~ ^[1-9][0-9]*$ ]] || stop "MAX_USED_PERCENT must be 1 or more."
+  [[ $WEBHOOK_TYPE =~ ^(discord|slack|google)$ ]] ||
+    stop "WEBHOOK_TYPE must be discord, slack or google."
+
+  SSH_COMMAND=(ssh -i "$SSH_KEY" -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30
+    -o StrictHostKeyChecking=accept-new -o LogLevel=ERROR)
+}
+
+# Run a command on the backup server.
+remote() {
+  "${SSH_COMMAND[@]}" "$BACKUP_HOST" "$1" </dev/null
+}
+
+# Finished snapshots, oldest first. Names are dates, so sorting by name sorts by age.
+list_snapshots() {
+  remote "find '$BACKUP_DIR' -mindepth 1 -maxdepth 1 -type d -name '$SNAPSHOT_PATTERN' -printf '%f\n'" | sort
+}
+
+# Read the number from the output of "df --output=pcent".
+used_percent() {
+  tail -n 1 <<<"$1" | tr -dc '0-9'
+}
+
+# Total size of the files in a folder, in bytes, without the parts that are not backed up.
+folder_bytes() {
+  find "$1" -path "$1/restored" -prune -o -path "$1/lost+found" -prune -o -type f -printf '%s\n' |
+    awk '{ total += $1 } END { printf "%d\n", total }'
+}
+
+# Read one number from the summary that rsync prints.
+rsync_stat() {
+  sed -n "s/^$2: \([0-9,]*\).*/\1/p" <<<"$1" | tr -d ','
+}
+
+run_backup() {
+  trap on_exit EXIT
+
+  # Without these checks, an unplugged disk would mean copying an empty folder,
+  # or filling up the system disk.
+  mountpoint -q "$SOURCE_DIR" || fail "the data disk is not mounted at $SOURCE_DIR"
+  remote true || fail "cannot connect to the backup server over SSH"
+  remote "mountpoint -q '$BACKUP_DIR'" || fail "the backup disk is not mounted on the backup server"
+
+  # Only one backup at a time.
+  exec 9<"$SOURCE_DIR"
+  if ! flock --nonblock 9; then
+    trap - EXIT
+    log "Another backup is still running, so this one did not start."
+    exit 1
+  fi
+
+  local name previous partial stats code=0
+  local -a link_option=()
+  name=$(date +%F_%H%M%S)
+  previous=$(list_snapshots | tail -n 1)
+  partial="$BACKUP_DIR/.in-progress"
+
+  # Files that have not changed become hard links to the previous snapshot.
+  # Every snapshot looks complete, but only new and changed files use space.
+  if [[ -n $previous ]]; then
+    link_option=(--link-dest="$BACKUP_DIR/$previous")
+  fi
+
+  log "Backup started: $SOURCE_DIR to $BACKUP_HOST:$BACKUP_DIR/$name"
+  # --fake-super keeps the owner and permissions of each file without needing root on the backup server.
+  stats=$(rsync -aHAX -M--fake-super -e "${SSH_COMMAND[*]}" --numeric-ids --delete --delete-excluded --stats \
+    --exclude=/lost+found/ --exclude=/restored/ \
+    "${link_option[@]}" "$SOURCE_DIR/" "$BACKUP_HOST:$partial/") || code=$?
+
+  # Code 24 means a file was deleted while rsync was working. That is normal.
+  if (( code != 0 && code != 24 )); then
+    fail "rsync stopped with error code $code. Older backups are safe."
+  fi
+
+  # The snapshot gets its real name only when it is complete.
+  remote "mv -T '$partial' '$BACKUP_DIR/$name'"
+
+  local old
+  while read -r old; do
+    log "Deleting old snapshot $old"
+    remote "rm -rf -- '$BACKUP_DIR/$old'"
+  done < <(list_snapshots | head -n "-$KEEP_SNAPSHOTS")
+
+  # Compare both sides. A small difference is normal, because people may be saving files.
+  local source_bytes backup_bytes difference verdict="✅ Sizes match" colour=green
+  source_bytes=$(folder_bytes "$SOURCE_DIR")
+  backup_bytes=$(remote "$(declare -f folder_bytes); folder_bytes '$BACKUP_DIR/$name'")
+  difference=$(( source_bytes > backup_bytes ? source_bytes - backup_bytes : backup_bytes - source_bytes ))
+  if (( difference * 20 > source_bytes )); then
+    verdict="⚠️ Sizes differ by more than 5%"
+    colour=amber
+  fi
+
+  local copied size used
+  copied=$(rsync_stat "$stats" 'Number of regular files transferred')
+  size=$(rsync_stat "$stats" 'Total transferred file size' | numfmt --to=iec --suffix=B)
+  used=$(used_percent "$(remote "df --output=pcent '$BACKUP_DIR'")")
+
+  log "Backup finished: $name, $copied new or changed files, $size, backup disk $used% full. $verdict"
+  send_alert "$colour" "✅ Backup finished" "Your files are safely copied." \
+    "New or changed" "$copied files ($size)" \
+    "Time taken" "$SECONDS seconds" \
+    "Backups kept" "$(list_snapshots | wc -l) of $KEEP_SNAPSHOTS" \
+    "NAS files" "$(numfmt --to=iec --suffix=B "$source_bytes")" \
+    "Backup copy" "$(numfmt --to=iec --suffix=B "$backup_bytes")" \
+    "Backup disk" "$used% full" \
+    "Checks" "✅ Connected to the backup server"$'\n'"✅ Both disks are mounted"$'\n'"$verdict" || true
+}
+
+check_backups() {
+  local problems='' used newest age_hours
+
+  if ! mountpoint -q "$SOURCE_DIR"; then
+    problems+=$'\n'"• The data disk is not mounted on the main server"
+  else
+    used=$(used_percent "$(df --output=pcent "$SOURCE_DIR")")
+    if (( used >= MAX_USED_PERCENT )); then
+      problems+=$'\n'"• The data disk is $used% full"
+    fi
+  fi
+
+  if ! remote true; then
+    problems+=$'\n'"• Cannot connect to the backup server over SSH"
+  elif ! remote "mountpoint -q '$BACKUP_DIR'"; then
+    problems+=$'\n'"• The backup disk is not mounted on the backup server"
+  else
+    used=$(used_percent "$(remote "df --output=pcent '$BACKUP_DIR'")")
+    if (( used >= MAX_USED_PERCENT )); then
+      problems+=$'\n'"• The backup disk is $used% full"
+    fi
+
+    newest=$(list_snapshots | tail -n 1)
+    if [[ -z $newest ]]; then
+      problems+=$'\n'"• No backup has finished yet"
+    else
+      # 2026-01-31_020000 becomes "2026-01-31 02:00:00"
+      age_hours=$(( ($(date +%s) - $(date -d "${newest:0:10} ${newest:11:2}:${newest:13:2}:${newest:15:2}" +%s)) / 3600 ))
+      if (( age_hours >= MAX_AGE_HOURS )); then
+        problems+=$'\n'"• The last good backup is $age_hours hours old"
+      fi
+    fi
+  fi
+
+  if [[ -n $problems ]]; then
+    log "Check found problems:$problems"
+    send_alert amber "⚠️ Backup check found a problem" "Please look at this today." \
+      "Problems" "${problems#$'\n'}" || true
+    exit 1
+  fi
+  log "Check passed: the newest backup is $newest"
+}
+
+# Restored files go into a new folder, so nothing you have now is overwritten.
+restore() {
+  local snapshot=${1:-} path=${2:-} target
+  [[ -n $snapshot && -n $path ]] || stop "use: nas-backup restore SNAPSHOT PATH"
+  mountpoint -q "$SOURCE_DIR" || stop "the data disk is not mounted at $SOURCE_DIR"
+  remote "mountpoint -q '$BACKUP_DIR'" || stop "cannot reach the backup disk on the backup server"
+
+  if [[ $snapshot == latest ]]; then
+    snapshot=$(list_snapshots | tail -n 1)
+    [[ -n $snapshot ]] || stop "there are no backups yet"
+  fi
+  list_snapshots | grep -Fxq -- "$snapshot" || stop "no backup is named $snapshot. Try: nas-backup list"
+
+  # Accept both "photos/a.jpg" and "/srv/nas/photos/a.jpg".
+  path=${path#"$SOURCE_DIR"/}
+  path=${path#/}
+  [[ "/$path/" != */../* ]] || stop "the path cannot contain .."
+  target="$SOURCE_DIR/restored/$snapshot"
+  mkdir -p "$target"
+  chown --reference="$SOURCE_DIR" "$SOURCE_DIR/restored" "$target"
+  chmod --reference="$SOURCE_DIR" "$SOURCE_DIR/restored" "$target"
+  rsync -aHAX -M--fake-super -e "${SSH_COMMAND[*]}" --numeric-ids --relative \
+    "$BACKUP_HOST:$BACKUP_DIR/$snapshot/./$path" "$target/" ||
+    stop "could not restore $path from $snapshot. Check the name of the file or folder."
+
+  log "Restored $path from $snapshot"
+  echo "It is here: $target/$path"
+  echo "Move it to where you want it. The 'restored' folder is not backed up."
+}
+
+case "${1:-}" in
+  run)        load_config; run_backup ;;
+  check)      load_config; check_backups ;;
+  list)       load_config; list_snapshots ;;
+  restore)    load_config; restore "${2:-}" "${3:-}" ;;
+  test-alert) load_config; send_alert blue "👋 Test message" "Backup alerts are working."; echo "Sent. Look in your chat." ;;
+  *)          sed -n '3,12s/^# \{0,1\}//p' "$0"; exit 1 ;;
+esac

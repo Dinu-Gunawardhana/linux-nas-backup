@@ -1,0 +1,31 @@
+#!/bin/bash
+# Azure runs this once, when the server starts for the first time.
+# It prepares the extra disk and mounts it at every start.
+set -euo pipefail
+
+# Azure connects the disk a little after the server starts, so wait up to 10 minutes.
+for _ in {1..120}; do
+  for disk in /dev/disk/azure/data/by-lun/10 /dev/disk/azure/scsi1/lun10; do
+    [[ -b $disk ]] && break 2
+  done
+  sleep 5
+done
+[[ -b $disk ]] || { echo "The extra disk did not appear." >&2; exit 1; }
+
+# Format the disk only if it is empty.
+if ! blkid "$disk"; then
+  mkfs.ext4 -L ${label} "$disk"
+fi
+
+mkdir -p ${folder}
+echo 'LABEL=${label} ${folder} ext4 defaults,nofail 0 2' >>/etc/fstab
+udevadm settle
+mount ${folder}
+%{ if backup_user != "" }
+# The main server logs in as this user, which has no password and no admin rights.
+useradd --create-home --shell /bin/bash ${backup_user}
+install -d -m 700 -o ${backup_user} -g ${backup_user} /home/${backup_user}/.ssh
+install -m 600 -o ${backup_user} -g ${backup_user} /dev/null /home/${backup_user}/.ssh/authorized_keys
+chown ${backup_user}:${backup_user} ${folder}
+chmod 700 ${folder}
+%{ endif }

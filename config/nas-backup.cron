@@ -1,0 +1,10 @@
+# When the backups run. The numbers are: minute hour day month weekday.
+# The times use the time zone of the server.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# Back up every day at 02:00.
+0 2 * * * root nas-backup run >/dev/null 2>&1
+
+# Check every day at 09:00.
+0 9 * * * root nas-backup check >/dev/null 2>&1
