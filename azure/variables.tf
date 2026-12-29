@@ -21,7 +21,7 @@ variable "ssh_public_key" {
 variable "location" {
   description = "The Azure region"
   type        = string
-  default     = "koreacentral"
+  default     = "indonesiacentral"
 }
 
 variable "main_size" {
@@ -33,5 +33,5 @@ variable "main_size" {
 variable "backup_size" {
   description = "Size of the backup server"
   type        = string
-  default     = "Standard_B1s"
+  default     = "Standard_B2ats_v2"
 }
